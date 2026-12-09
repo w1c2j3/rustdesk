@@ -106,6 +106,8 @@ pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
 pub mod screenshot;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod usb_redir;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -5068,6 +5070,10 @@ pub enum Data {
     ResetDecoder(Option<usize>),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UsbRedirAttach((String, bool)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    UsbRedirDetach((i32, String)),
 }
 
 pub async fn confirm_insecure_connection(

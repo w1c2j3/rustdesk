@@ -3876,7 +3876,7 @@ checksum = "9a3a5bfb195931eeb336b2a7b4d761daec841b97f947d34394601737a7bba5e4"
 [[package]]
 name = "hwcodec"
 version = "0.8.0"
-source = "git+https://github.com/rustdesk-org/hwcodec#ec38ebaf2454269d4c5668a57e3813c6e5541be7"
+source = "git+https://github.com/w1c2j3/hwcodec?rev=3664b6a77eaa551c57419693b88bb000f4d4f05d#3664b6a77eaa551c57419693b88bb000f4d4f05d"
 dependencies = [
  "bindgen 0.59.2",
  "cc",
@@ -7158,6 +7158,7 @@ dependencies = [
  "tray-icon",
  "ttf-parser",
  "url",
+ "usb_redir",
  "uuid",
  "virtual_display",
  "wallpaper",
@@ -9110,6 +9111,21 @@ name = "urlencoding"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
+
+[[package]]
+name = "usb_redir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base",
+ "bytes",
+ "libc",
+ "log",
+ "serde 1.0.228",
+ "tokio",
+ "winapi 0.3.9",
+]
 
 [[package]]
 name = "users"

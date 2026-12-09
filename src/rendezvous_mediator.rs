@@ -1552,6 +1552,7 @@ async fn udp_nat_listen(
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);
         meta.is_kcp = true;
+        meta.kcp_telemetry = Some(stream.0.telemetry());
         crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
         Ok(())
     };

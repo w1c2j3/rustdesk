@@ -3,6 +3,7 @@ pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod hdr;
 pub mod mag;
+pub mod priority;
 
 use winapi::{
     shared::{
@@ -100,7 +101,12 @@ impl Capturer {
                 )
             });
             if res.is_ok() {
-                wrap_hresult(unsafe { (*display.adapter.0).GetDesc1(&mut adapter_desc1) })
+                let desc_res =
+                    wrap_hresult(unsafe { (*display.adapter.0).GetDesc1(&mut adapter_desc1) });
+                if desc_res.is_ok() {
+                    priority::boost_gpu_scheduling_priority(device, &adapter_desc1);
+                }
+                desc_res
             } else {
                 res
             }

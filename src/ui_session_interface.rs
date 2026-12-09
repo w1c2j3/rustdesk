@@ -34,7 +34,7 @@ use std::{
     ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::SystemTime,
@@ -81,6 +81,10 @@ pub struct Session<T: InvokeUiSession> {
     // peer sends a shape once, and a window asks for it whenever it has to draw it again.
     #[cfg(feature = "flutter")]
     pub cursor_shapes: Arc<RwLock<HashMap<u64, CursorData>>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub peer_usb_redir_supported: Arc<AtomicBool>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub usb_redir_channels: Arc<Mutex<HashMap<i32, usb_redir::UsbChannelSnapshot>>>,
 }
 
 #[derive(Clone)]
@@ -477,6 +481,135 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn take_screenshot(&self, display: i32, sid: String) {
         self.send(Data::TakeScreenshot((display, sid)));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn list_local_usb_devices(
+        &self,
+    ) -> hbb_common::ResultType<Vec<usb_redir::UsbDeviceDescriptor>> {
+        usb_redir::default_stub_backend().list_devices()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn attach_usb_device(&self, bus_id: String, force_unsafe: bool) {
+        self.send(Data::UsbRedirAttach((bus_id, force_unsafe)));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn detach_usb_device(&self, channel_id: i32, reason: String) {
+        self.send(Data::UsbRedirDetach((channel_id, reason)));
+    }
+
+    pub fn is_usb_redir_supported(&self) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.peer_usb_redir_supported.load(Ordering::Relaxed)
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            false
+        }
+    }
+
+    pub fn usb_redir_state_json(&self) -> String {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let backend = usb_redir::default_stub_backend();
+            let stub_supported = backend.is_available();
+            let peer_supported = self.peer_usb_redir_supported.load(Ordering::Relaxed);
+            let snapshots: Vec<usb_redir::UsbChannelSnapshot> = self
+                .usb_redir_channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            let (devices_res, list_error) = match backend.list_devices() {
+                Ok(list) => (list, String::new()),
+                Err(e) => (Vec::new(), e.to_string()),
+            };
+            let devices: Vec<serde_json::Value> = devices_res
+                .iter()
+                .map(|dev| {
+                    let decision = usb_redir::DeviceSafetyPolicy::evaluate(dev, false);
+                    let snap = snapshots.iter().find(|s| s.bus_id == dev.bus_id);
+                    let recommendation = match decision.recommendation {
+                        usb_redir::RedirectionRecommendation::RawUsbIp => "raw_usbip",
+                        usb_redir::RedirectionRecommendation::VirtualDriveFastPath => {
+                            "virtual_drive_fast_path"
+                        }
+                        usb_redir::RedirectionRecommendation::VirtualMediaFastPath => {
+                            "virtual_media_fast_path"
+                        }
+                        usb_redir::RedirectionRecommendation::BlockUnsafe => "block_unsafe",
+                    };
+                    let status = match snap {
+                        Some(s) if s.attached => "attached",
+                        Some(_) => "attaching",
+                        None => "available",
+                    };
+                    serde_json::json!({
+                        "bus_id": dev.bus_id,
+                        "display_name": dev.display_name(),
+                        "vendor_id": dev.vendor_id,
+                        "product_id": dev.product_id,
+                        "speed": format!("{:?}", dev.speed),
+                        "status": status,
+                        "channel_id": snap.map(|s| s.channel_id),
+                        "rhport": snap.and_then(|s| s.rhport),
+                        "allowed": decision.allowed,
+                        "hard_blocked": decision.hard_blocked,
+                        "recommendation": recommendation,
+                        "safety_reason": decision.reason,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "backend": backend.backend_name(),
+                "stub_supported": stub_supported,
+                "peer_supported": peer_supported,
+                "error": list_error,
+                "devices": devices,
+            })
+            .to_string()
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            r#"{"backend":"unsupported","stub_supported":false,"peer_supported":false,"error":"","devices":[]}"#.to_owned()
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn handle_usb_redir_action(&self, action_json: &str) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(action_json) else {
+            log::warn!("Invalid usb_redir_action JSON");
+            return;
+        };
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        match action {
+            "attach" => {
+                if let Some(bus_id) = val.get("bus_id").and_then(|v| v.as_str()) {
+                    let force_unsafe = val
+                        .get("force_unsafe")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    self.attach_usb_device(bus_id.to_owned(), force_unsafe);
+                }
+            }
+            "detach" => {
+                if let Some(ch_id) = val.get("channel_id").and_then(|v| v.as_i64()) {
+                    let reason = val
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Detached by user")
+                        .to_owned();
+                    self.detach_usb_device(ch_id as i32, reason);
+                }
+            }
+            other => {
+                log::warn!("Unknown usb_redir_action: {}", other);
+            }
+        }
     }
 
     pub fn is_recording(&self) -> bool {
@@ -1767,6 +1900,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
+    fn handle_usb_redir_event(&self, _event_json: String) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {

@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
+import 'package:flutter_hbb/common/widgets/usb_redir_dialog.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -794,6 +795,15 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         actionId: kShortcutActionScreenshot,
       ));
     }
+  }
+  // USB redirection (desktop controller -> controlled host)
+  if (isDefaultConn && isDesktop && (isWindows || isLinux)) {
+    v.add(TTextMenu(
+      child: Text(translate('USB redirection')),
+      onPressed: () {
+        showUsbRedirDialog(context, ffi);
+      },
+    ));
   }
   // fingerprint
   if (!(isDesktop || isWebDesktop)) {

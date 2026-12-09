@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod link_pressure;
+
 /*
 FPS adjust:
 a. new user connected => set to INIT_FPS
@@ -82,6 +84,8 @@ struct UserDelay {
     samples_since_restore: Option<u8>,  // set by a restore, cleared once it proved stable
     stall_reference_fps: Option<u32>,   // fps when the outstanding probe passed two seconds
     startup_good_samples: u8,           // u8::MAX permanently ends startup acceleration
+    link_pressure: link_pressure::LinkPressureDetector,
+    has_loss_telemetry: bool,
 }
 
 impl UserDelay {
@@ -229,6 +233,18 @@ impl UserDelay {
             return None;
         }
         let excess = self.avg_delay();
+        // When warmed-up transport loss telemetry (KCP retransmit tracking) confirms random
+        // uncorrelated wireless packet loss rather than burst-correlated congestion or
+        // zero-loss bufferbloat, avoid premature bitrate cuts on brief (< 6 samples, < 300ms)
+        // transient retransmit jitter.
+        if self.has_loss_telemetry
+            && self.stall_ticks == 0
+            && self.consecutive_bad_samples < 6
+            && excess < 300
+            && self.link_pressure.has_confirmed_uncorrelated_loss()
+        {
+            return None;
+        }
         let confirmed = self.consecutive_bad_samples >= 3;
         Some(if excess < 200 {
             0.95
@@ -461,6 +477,15 @@ impl VideoQoS {
     }
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
+        self.user_network_delay_with_loss(id, delay, None);
+    }
+
+    pub fn user_network_delay_with_loss(
+        &mut self,
+        id: i32,
+        delay: u32,
+        loss_delta: Option<(u32, u32)>,
+    ) {
         let target_ratio = self.latest_quality().ratio();
         // Fewer frames only save bytes with encoders that size frames for a fixed rate;
         // bitrate-targeted encoders keep the bitrate, so the bitrate has to come down first.
@@ -491,6 +516,14 @@ impl VideoQoS {
             }
             user.delay.add_delay(delay);
             let mut avg_delay = user.delay.avg_delay();
+            if let Some((sent_packets, lost_packets)) = loss_delta {
+                user.delay.has_loss_telemetry = true;
+                user.delay.link_pressure.observe(link_pressure::PacketGroupSample {
+                    sent_packets,
+                    lost_packets,
+                    delay_delta_ms: (avg_delay as f64) - (old_avg_delay as f64),
+                });
+            }
             avg_delay = avg_delay.max(10);
             // Each viewer adapts from its own target, starts at INIT_FPS and is capped
             // by its own limit.  The stream follows the slowest viewer in adjust_fps;
@@ -755,9 +788,16 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        // Calculate max bitrate ramp step per interval: keep 150kbps conservative step when
+        // latency is elevated, but allow proportional recovery (up to 10% / 1500kbps) on clean
+        // low-latency (< 50ms) paths so 2K/4K streams recover promptly after transient spikes.
+        let step_kbps = if max_delay < 50 {
+            (current_bitrate / 10).clamp(150, 1500)
+        } else {
+            150
+        };
+        let ratio_add_step = if current_bitrate > 0 {
+            Some((current_bitrate + step_kbps) as f32 * current_ratio / current_bitrate as f32)
         } else {
             None
         };
@@ -785,12 +825,12 @@ impl VideoQoS {
         }
 
         // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
+        if let Some(ratio_add_step) = ratio_add_step {
+            if v > ratio_add_step
+                && ratio_add_step > current_ratio
                 && current_ratio >= BR_SPEED
             {
-                v = ratio_add_150kbps;
+                v = ratio_add_step;
             }
         }
 

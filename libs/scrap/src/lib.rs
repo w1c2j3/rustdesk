@@ -20,6 +20,20 @@ pub mod wayland;
 #[cfg(dxgi)]
 pub mod dxgi;
 
+#[cfg(dxgi)]
+pub use dxgi::priority::HighResCaptureThreadGuard;
+
+#[cfg(not(dxgi))]
+pub struct HighResCaptureThreadGuard;
+
+#[cfg(not(dxgi))]
+impl HighResCaptureThreadGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        Self
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod android;
 

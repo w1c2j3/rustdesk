@@ -744,6 +744,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let _high_res_timer_guard = scrap::HighResCaptureThreadGuard::enter();
+    let mut last_encoder_fps = VIDEO_QOS.lock().unwrap().fps();
 
     while sp.ok() {
         #[cfg(windows)]
@@ -752,6 +754,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut encoder,
             &mut quality,
             &mut spf,
+            &mut last_encoder_fps,
             client_record,
             &mut send_counter,
             &mut second_instant,
@@ -1118,11 +1121,13 @@ fn get_encoder_config(
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
             if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+                let fps = VIDEO_QOS.lock().unwrap().fps();
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,
                     height: c.height,
                     quality,
+                    fps,
                     feature,
                     keyframe_interval,
                 });
@@ -1466,6 +1471,7 @@ fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
     spf: &mut Duration,
+    last_encoder_fps: &mut u32,
     client_record: bool,
     send_counter: &mut usize,
     second_instant: &mut Instant,
@@ -1473,6 +1479,11 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
+    let current_fps = video_qos.fps();
+    if current_fps != *last_encoder_fps {
+        *last_encoder_fps = current_fps;
+        allow_err!(encoder.set_framerate(current_fps));
+    }
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {

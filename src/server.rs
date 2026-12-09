@@ -73,6 +73,8 @@ pub mod input_service {
 mod connection;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod usb_redir_service;
 pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
@@ -91,6 +93,7 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
+    pub kcp_telemetry: Option<Arc<crate::kcp_stream::KcpTransportTelemetry>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

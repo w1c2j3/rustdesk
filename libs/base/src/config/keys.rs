@@ -112,6 +112,7 @@ pub const OPTION_SHOW_VIRTUAL_MOUSE: &str = "show-virtual-mouse";
 pub const OPTION_SHOW_VIRTUAL_JOYSTICK: &str = "show-virtual-joystick";
 pub const OPTION_ENABLE_FLUTTER_HTTP_ON_RUST: &str = "enable-flutter-http-on-rust";
 pub const OPTION_ALLOW_ASK_FOR_NOTE: &str = "allow-ask-for-note";
+pub const OPTION_ALLOW_USB_REDIR: &str = "allow-usb-redir";
 
 // built-in options
 pub const OPTION_DISPLAY_NAME: &str = "display-name";

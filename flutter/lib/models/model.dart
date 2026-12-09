@@ -135,6 +135,8 @@ class FfiModel with ChangeNotifier {
   bool isRefreshing = false;
 
   Timer? timerScreenshot;
+  final RxInt usbRedirVersion = 0.obs;
+  Map<String, dynamic>? lastUsbRedirEvent;
 
   Rect? get rect => _rect;
   bool get isOriginalResolutionSet =>
@@ -469,6 +471,8 @@ class FfiModel with ChangeNotifier {
         _handlePrinterRequest(evt, sessionId, peerId);
       } else if (name == 'screenshot') {
         _handleScreenshot(evt, sessionId, peerId);
+      } else if (name == 'usb_redir') {
+        _handleUsbRedirEvent(evt);
       } else if (name == 'exit_relative_mouse_mode') {
         // Handle exit shortcut from rdev grab loop (Ctrl+Alt on Win/Linux, Cmd+G on macOS)
         parent.target?.inputModel.exitRelativeMouseModeWithKeyRelease();
@@ -481,6 +485,21 @@ class FfiModel with ChangeNotifier {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
     };
+  }
+
+  void _handleUsbRedirEvent(Map<String, dynamic> evt) {
+    final raw = evt['data'];
+    if (raw is String && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          lastUsbRedirEvent = decoded;
+        }
+      } catch (e) {
+        debugPrint('Failed to parse usb_redir event: $e');
+      }
+    }
+    usbRedirVersion.value++;
   }
 
   _handleScreenshot(

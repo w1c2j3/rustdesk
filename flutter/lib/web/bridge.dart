@@ -1965,6 +1965,12 @@ class RustdeskImpl {
     if (key == 'login_method') {
       return js.context.callMethod('getByName', ['login_method']);
     }
+    if (key == 'is_usb_redir_supported') {
+      return 'false';
+    }
+    if (key == 'usb_redir_state') {
+      return '{"backend":"web","stub_supported":false,"peer_supported":false,"error":"","devices":[]}';
+    }
     throw UnimplementedError("sessionGetCommonSync");
   }
 

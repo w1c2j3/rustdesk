@@ -394,6 +394,8 @@ pub struct Connection<'a> {
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
     port_forward_mux: Option<super::port_forward_mux::PortForwardMux>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    usb_redir: Option<super::usb_redir_service::UsbRedirService>,
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
@@ -417,6 +419,7 @@ pub struct Connection<'a> {
         hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
     )>,
     control_permissions: Option<ControlPermissions>,
+    kcp_telemetry: Option<Arc<crate::kcp_stream::KcpTransportTelemetry>>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
     lock_after_session_end: bool,
@@ -589,6 +592,7 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            kcp_telemetry,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -641,6 +645,8 @@ impl Connection<'_> {
             terminal: false,
             port_forward_socket: None,
             port_forward_mux: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            usb_redir: None,
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
@@ -657,6 +663,7 @@ impl Connection<'_> {
             #[cfg(windows)]
             privacy_preparation: None,
             control_permissions,
+            kcp_telemetry,
             last_test_delay: None,
             network_delay: 0,
             lock_after_session_end: false,
@@ -2200,6 +2207,8 @@ impl Connection<'_> {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            usb_redir: super::usb_redir_service::UsbRedirService::is_supported(),
             ..Default::default()
         })
         .into();
@@ -2535,6 +2544,35 @@ impl Connection<'_> {
         mux.handle(ch, || {
             Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions)
         });
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn usb_redir_permitted(&self) -> bool {
+        #[cfg(feature = "flutter")]
+        {
+            if Config::get_option(keys::OPTION_ACCESS_MODE) == "view" {
+                return false;
+            }
+        }
+        // `allow-usb-redir` defaults to disabled (opt-in via explicit "Y") so kernel-level
+        // virtual USB injection never activates without host consent.
+        config::option2bool(
+            keys::OPTION_ALLOW_USB_REDIR,
+            &Config::get_option(keys::OPTION_ALLOW_USB_REDIR),
+        )
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn handle_usb_redir_channel(&mut self, ch: UsbRedirChannel) {
+        if self.usb_redir.is_none() {
+            if let Some(tx) = self.inner.tx.clone() {
+                self.usb_redir = Some(super::usb_redir_service::UsbRedirService::new(tx));
+            }
+        }
+        let permitted = self.usb_redir_permitted();
+        if let Some(svc) = self.usb_redir.as_mut() {
+            svc.handle(ch, || permitted);
+        }
     }
 
     #[inline]
@@ -3283,10 +3321,11 @@ impl Connection<'_> {
                 if let Some(tm) = self.last_test_delay {
                     self.last_test_delay = None;
                     let new_delay = tm.elapsed().as_millis() as u32;
+                    let loss_delta = self.kcp_telemetry.as_ref().map(|t| t.take_delta());
                     video_service::VIDEO_QOS
                         .lock()
                         .unwrap()
-                        .user_network_delay(self.inner.id(), new_delay);
+                        .user_network_delay_with_loss(self.inner.id(), new_delay, loss_delta);
                     self.network_delay = new_delay;
                 }
             }
@@ -4277,6 +4316,8 @@ impl Connection<'_> {
                     }
                 }
                 Some(message::Union::PortForwardChannel(ch)) => self.handle_port_forward_channel(ch),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Some(message::Union::UsbRedirChannel(ch)) => self.handle_usb_redir_channel(ch),
                 Some(message::Union::TerminalAction(action)) => {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     allow_err!(self.handle_terminal_action(action).await);
@@ -5582,6 +5623,10 @@ impl Connection<'_> {
         if let Some(mut mux) = self.port_forward_mux.take() {
             mux.close_all();
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(mut usb) = self.usb_redir.take() {
+            usb.close_all();
+        }
     }
 
     // The `reason` should be consistent with `check_if_retry` if not empty
@@ -6444,6 +6489,7 @@ impl Connection<'_> {
             Some(message::Union::TerminalAction(_)) => "terminal_action",
             Some(message::Union::TerminalResponse(_)) => "terminal_response",
             Some(message::Union::PortForwardChannel(_)) => "port_forward_channel",
+            Some(message::Union::UsbRedirChannel(_)) => "usb_redir_channel",
             Some(message::Union::OsLogin(_)) => "os_login",
             Some(message::Union::Misc(misc)) => Self::misc_message_family(misc),
             Some(_) => "message.other",

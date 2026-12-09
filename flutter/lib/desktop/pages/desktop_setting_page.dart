@@ -1294,6 +1294,14 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(context, 'Enable remote configuration modification',
                 kOptionAllowRemoteConfigModification,
                 enabled: enabled, fakeValue: fakeValue),
+            if (isWindows || isLinux)
+              _OptionCheckBox(
+                context,
+                'Allow USB redirection',
+                kOptionAllowUsbRedir,
+                enabled: enabled && initialKey != 'view',
+                fakeValue: initialKey == 'view' ? false : null,
+              ),
           ],
         ),
       ]);

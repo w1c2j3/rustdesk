@@ -1143,6 +1143,10 @@ impl InvokeUiSession for FlutterHandler {
         }
     }
 
+    fn handle_usb_redir_event(&self, event_json: String) {
+        self.push_event("usb_redir", &[("data", json!(event_json))], &[]);
+    }
+
     fn handle_terminal_response(&self, response: TerminalResponse) {
         use base::message_proto::terminal_response::Union;
 

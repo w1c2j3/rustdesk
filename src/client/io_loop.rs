@@ -104,6 +104,10 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    usb_redir: crate::client::usb_redir::UsbRedirClient,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    usb_evt_rx: mpsc::UnboundedReceiver<usb_redir::UsbSessionEvent>,
 }
 
 #[derive(Default)]
@@ -113,6 +117,7 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    support_usb_redir: bool,
 }
 
 impl ParsedPeerInfo {
@@ -129,6 +134,14 @@ impl<T: InvokeUiSession> Remote<T> {
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let (usb_evt_tx, usb_evt_rx) = mpsc::unbounded_channel();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let usb_redir = crate::client::usb_redir::UsbRedirClient::new(
+            sender.clone(),
+            handler.usb_redir_channels.clone(),
+            Some(usb_evt_tx),
+        );
         Self {
             handler,
             audio_sender: crate::client::start_audio_thread(),
@@ -158,6 +171,24 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            usb_redir,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            usb_evt_rx,
+        }
+    }
+
+    async fn next_usb_event(&mut self) -> Option<String> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.usb_evt_rx
+                .recv()
+                .await
+                .and_then(|evt| serde_json::to_string(&evt).ok())
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            std::future::pending().await
         }
     }
 
@@ -333,6 +364,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
+                        Some(usb_evt_json) = self.next_usb_event() => {
+                            self.handler.handle_usb_redir_event(usb_evt_json);
+                        }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
@@ -429,6 +463,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    self.handler
+                        .peer_usb_redir_supported
+                        .store(false, Ordering::Relaxed);
+                    self.usb_redir.close_all();
                 }
                 if kcp.is_some() {
                     // Attempted rather than skipped even here: if the loss was one-way the peer
@@ -1399,6 +1440,35 @@ impl<T: InvokeUiSession> Remote<T> {
                     ..Default::default()
                 });
                 allow_err!(peer.send(&msg).await);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Data::UsbRedirAttach((bus_id, force_unsafe)) => {
+                if !self.peer_info.support_usb_redir {
+                    let msg = "Remote host does not support USB redirection or VHCI driver is unavailable.";
+                    self.handler.handle_usb_redir_event(
+                        serde_json::json!({
+                            "type": "error",
+                            "bus_id": bus_id,
+                            "message": msg,
+                        })
+                        .to_string(),
+                    );
+                } else if let Err(err) = self.usb_redir.attach_device(&bus_id, force_unsafe).await {
+                    let err_str = err.to_string();
+                    log::warn!("USB attach failed for {}: {}", bus_id, err_str);
+                    self.handler.handle_usb_redir_event(
+                        serde_json::json!({
+                            "type": "error",
+                            "bus_id": bus_id,
+                            "message": err_str,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Data::UsbRedirDetach((channel_id, reason)) => {
+                self.usb_redir.detach_device(channel_id, &reason);
             }
             _ => {}
         }
@@ -2607,6 +2677,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     self.handler.handle_terminal_response(response);
                 }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Some(message::Union::UsbRedirChannel(ch)) => {
+                    self.usb_redir.handle_frame(ch);
+                }
                 _ => {}
             }
         }
@@ -2617,9 +2691,23 @@ impl<T: InvokeUiSession> Remote<T> {
         self.last_auto_fps = None;
         self.peer_info.platform = pi.platform.clone();
 
-        // Check features field for terminal support
+        // Check features field for terminal and USB redirection support
         if let Some(features) = pi.features.as_ref() {
             self.peer_info.support_terminal = features.terminal;
+            self.peer_info.support_usb_redir = features.usb_redir;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                self.handler
+                    .peer_usb_redir_supported
+                    .store(features.usb_redir, Ordering::Relaxed);
+                self.handler.handle_usb_redir_event(
+                    serde_json::json!({
+                        "type": "peer_support",
+                        "supported": features.usb_redir,
+                    })
+                    .to_string(),
+                );
+            }
         }
 
         if let Ok(platform_additions) =

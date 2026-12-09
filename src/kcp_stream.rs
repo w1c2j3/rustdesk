@@ -12,11 +12,98 @@ use kcp_sys::{
     packet_def::{KcpPacket, KcpPacketHeader},
     stream,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+
+const IKCP_OVERHEAD: usize = 24;
+const IKCP_CMD_PUSH: u8 = 81;
+
+#[derive(Default)]
+struct KcpTelemetryInner {
+    initialized: bool,
+    max_sn: u32,
+    sent_since_poll: u32,
+    retrans_since_poll: u32,
+}
+
+/// Lock-free-friendly per-connection KCP packet counter tracking sent vs retransmitted
+/// `IKCP_CMD_PUSH` segments so `VideoQoS`'s `LinkPressureDetector` can separate random
+/// wireless loss from burst-correlated congestion.
+#[derive(Default)]
+pub struct KcpTransportTelemetry {
+    inner: Mutex<KcpTelemetryInner>,
+}
+
+impl KcpTransportTelemetry {
+    pub fn observe_outgoing_packet(&self, pkt: &KcpPacket) {
+        if !pkt.header().is_data() {
+            return;
+        }
+        self.observe_kcp_payload(pkt.payload());
+    }
+
+    /// Parses one or more coalesced standard KCP segments from a UDP payload.
+    pub fn observe_kcp_payload(&self, payload: &[u8]) {
+        let mut offset = 0usize;
+        let mut sent = 0u32;
+        let mut retrans = 0u32;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while offset + IKCP_OVERHEAD <= payload.len() {
+            let cmd = payload[offset + 4];
+            let sn = u32::from_le_bytes([
+                payload[offset + 12],
+                payload[offset + 13],
+                payload[offset + 14],
+                payload[offset + 15],
+            ]);
+            let seg_len = u32::from_le_bytes([
+                payload[offset + 20],
+                payload[offset + 21],
+                payload[offset + 22],
+                payload[offset + 23],
+            ]) as usize;
+            let next = offset
+                .saturating_add(IKCP_OVERHEAD)
+                .saturating_add(seg_len);
+            if next > payload.len() {
+                break;
+            }
+            if cmd == IKCP_CMD_PUSH {
+                sent = sent.saturating_add(1);
+                if guard.initialized {
+                    // Signed wrapping difference: `sn <= max_sn` means retransmission.
+                    if (guard.max_sn.wrapping_sub(sn) as i32) >= 0 {
+                        retrans = retrans.saturating_add(1);
+                    } else {
+                        guard.max_sn = sn;
+                    }
+                } else {
+                    guard.initialized = true;
+                    guard.max_sn = sn;
+                }
+            }
+            offset = next;
+        }
+        guard.sent_since_poll = guard.sent_since_poll.saturating_add(sent);
+        guard.retrans_since_poll = guard.retrans_since_poll.saturating_add(retrans);
+    }
+
+    /// Atomically reads and resets `(sent_segments, retransmitted_segments)` since the last poll.
+    pub fn take_delta(&self) -> (u32, u32) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let out = (guard.sent_since_poll, guard.retrans_since_poll);
+        guard.sent_since_poll = 0;
+        guard.retrans_since_poll = 0;
+        out
+    }
+}
 
 pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
+    telemetry: Arc<KcpTransportTelemetry>,
     stop_sender: Option<oneshot::Sender<()>>,
 }
 
@@ -50,6 +137,10 @@ impl KcpStream {
         self.endpoint.peer_silent_for(&self.conn_id)
     }
 
+    pub fn telemetry(&self) -> Arc<KcpTransportTelemetry> {
+        self.telemetry.clone()
+    }
+
     fn create_framed(stream: stream::KcpStream, local_addr: Option<SocketAddr>) -> Stream {
         Stream::Tcp(FramedStream(
             tokio_util::codec::Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
@@ -75,12 +166,20 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
+        let telemetry = Arc::new(KcpTransportTelemetry::default());
         if let Some(packet) = init_packet {
             if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
                 input.send(packet.into()).await?;
             }
         }
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        Self::kcp_io(
+            udp_socket.clone(),
+            input,
+            output,
+            telemetry.clone(),
+            stop_receiver,
+        )
+        .await;
 
         let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
@@ -88,6 +187,7 @@ impl KcpStream {
                 Self {
                     endpoint,
                     conn_id,
+                    telemetry,
                     stop_sender: Some(stop_sender),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
@@ -112,7 +212,15 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let telemetry = Arc::new(KcpTransportTelemetry::default());
+        Self::kcp_io(
+            udp_socket.clone(),
+            input,
+            output,
+            telemetry.clone(),
+            stop_receiver,
+        )
+        .await;
 
         let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
@@ -120,6 +228,7 @@ impl KcpStream {
                 Self {
                     endpoint,
                     conn_id,
+                    telemetry,
                     stop_sender: Some(stop_sender),
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
@@ -133,6 +242,7 @@ impl KcpStream {
         udp_socket: Arc<UdpSocket>,
         input: mpsc::Sender<KcpPacket>,
         mut output: mpsc::Receiver<KcpPacket>,
+        telemetry: Arc<KcpTransportTelemetry>,
         mut stop_receiver: oneshot::Receiver<()>,
     ) {
         let udp = udp_socket.clone();
@@ -149,6 +259,7 @@ impl KcpStream {
                         break;
                     }
                     Some(data) = output.recv() => {
+                        telemetry.observe_outgoing_packet(&data);
                         if let Err(e) = udp.send(&data.inner()).await {
                             if let Some(n) = KCP_SEND_ERR_LOG.due() {
                                 log::debug!("KCP send error x{n} (treated as loss), last: {e}");
@@ -274,5 +385,33 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(got, N, "graceful close lost frames");
+    }
+
+    #[test]
+    fn test_kcp_telemetry_counts_push_and_retransmits() {
+        let telem = KcpTransportTelemetry::default();
+        let make_seg = |cmd: u8, sn: u32, payload_len: usize| {
+            let mut buf = vec![0u8; IKCP_OVERHEAD + payload_len];
+            buf[4] = cmd;
+            buf[12..16].copy_from_slice(&sn.to_le_bytes());
+            buf[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
+            buf
+        };
+        // Two coalesced fresh PUSH segments (sn=0, sn=1) + one ACK (cmd=82, ignored).
+        let mut dgram = Vec::new();
+        dgram.extend_from_slice(&make_seg(IKCP_CMD_PUSH, 0, 10));
+        dgram.extend_from_slice(&make_seg(IKCP_CMD_PUSH, 1, 12));
+        dgram.extend_from_slice(&make_seg(82, 0, 0));
+        telem.observe_kcp_payload(&dgram);
+        assert_eq!(telem.take_delta(), (2, 0));
+
+        // Retransmit sn=0 and sn=1, plus fresh sn=2.
+        let mut dgram2 = Vec::new();
+        dgram2.extend_from_slice(&make_seg(IKCP_CMD_PUSH, 0, 10));
+        dgram2.extend_from_slice(&make_seg(IKCP_CMD_PUSH, 1, 12));
+        dgram2.extend_from_slice(&make_seg(IKCP_CMD_PUSH, 2, 8));
+        telem.observe_kcp_payload(&dgram2);
+        assert_eq!(telem.take_delta(), (3, 2));
+        assert_eq!(telem.take_delta(), (0, 0));
     }
 }

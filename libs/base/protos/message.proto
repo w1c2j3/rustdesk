@@ -104,6 +104,7 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  bool usb_redir = 4;
 }
 
 message CodecAbility {
@@ -1002,6 +1003,85 @@ message PortForwardChannel {
   }
 }
 
+enum UsbSpeed {
+  USB_SPEED_UNKNOWN = 0;
+  USB_SPEED_LOW = 1;
+  USB_SPEED_FULL = 2;
+  USB_SPEED_HIGH = 3;
+  USB_SPEED_WIRELESS = 4;
+  USB_SPEED_SUPER = 5;
+  USB_SPEED_SUPER_PLUS = 6;
+}
+
+message UsbInterfaceInfo {
+  uint32 interface_class = 1;
+  uint32 interface_subclass = 2;
+  uint32 interface_protocol = 3;
+}
+
+message UsbDeviceInfo {
+  string bus_id = 1;
+  uint32 busnum = 2;
+  uint32 devnum = 3;
+  UsbSpeed speed = 4;
+  uint32 vendor_id = 5;
+  uint32 product_id = 6;
+  uint32 bcd_device = 7;
+  uint32 device_class = 8;
+  uint32 device_subclass = 9;
+  uint32 device_protocol = 10;
+  uint32 configuration_value = 11;
+  uint32 num_configurations = 12;
+  uint32 num_interfaces = 13;
+  repeated UsbInterfaceInfo interfaces = 14;
+  string manufacturer = 15;
+  string product = 16;
+  string serial_number = 17;
+}
+
+message UsbRedirAttach {
+  int32 channel_id = 1;
+  UsbDeviceInfo device = 2;
+  uint32 window = 3;
+  bool force_unsafe = 4;
+}
+
+message UsbRedirAttached {
+  int32 channel_id = 1;
+  bool success = 2;
+  string message = 3;
+  uint32 window = 4;
+  uint32 rhport = 5;
+}
+
+// Carries raw USB/IP v1.1.1 URB wire frames chunked to <= MAX_FRAME bytes.
+message UsbRedirData {
+  int32 channel_id = 1;
+  bytes data = 2;
+}
+
+message UsbRedirDetach {
+  int32 channel_id = 1;
+  string reason = 2;
+}
+
+message UsbRedirWindowUpdate {
+  int32 channel_id = 1;
+  uint32 add = 2;
+}
+
+// Symmetric USB-over-IP channel frame, modeled after PortForwardChannel.
+// `attach` only travels controller -> controlled; `attached` only controlled -> controller.
+message UsbRedirChannel {
+  oneof union {
+    UsbRedirAttach attach = 1;
+    UsbRedirAttached attached = 2;
+    UsbRedirData data = 3;
+    UsbRedirDetach detach = 4;
+    UsbRedirWindowUpdate window_update = 5;
+  }
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1037,5 +1117,6 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    UsbRedirChannel usb_redir_channel = 35;
   }
 }
